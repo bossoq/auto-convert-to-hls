@@ -1,7 +1,9 @@
 import { Worker } from 'worker_threads'
 import { DefaultRenditions, DefaultFPS } from './default-renditions'
 import fs from 'fs'
-import { PrismaClient } from '@prisma/client'
+import path from 'path'
+import type { PrismaClient } from '@prisma/client'
+import { prisma } from '../db'
 import type { Options, Queue } from '../types'
 import { logInfo, logError } from '../logger'
 
@@ -15,6 +17,19 @@ type TranscodeWorkerMessage =
   | { progress: { frames: number; fps: number; speed: number } }
   | { done: true }
   | { failed: string }
+
+// Workers live next to this file: compiled .js in production (dist/), .ts
+// under ts-node-dev. Only the .ts case needs a TypeScript loader, and it gets
+// the transpile-only one — a type-checking compiler per worker thread costs
+// hundreds of MB.
+const WorkerExt = path.extname(__filename)
+const workerFile = (name: string) => path.join(__dirname, `${name}${WorkerExt}`)
+const workerOptions = (queue: Queue) => ({
+  workerData: queue,
+  ...(WorkerExt === '.ts'
+    ? { execArgv: ['-r', 'ts-node/register/transpile-only'] }
+    : {}),
+})
 
 export class Transcoder {
   private busy: boolean
@@ -37,7 +52,7 @@ export class Transcoder {
     this.currentFrames = 0
     this.currentFPS = 0
     this.currentSpeed = 0
-    this.prisma = new PrismaClient()
+    this.prisma = prisma
     this.io = null
   }
 
@@ -153,9 +168,10 @@ export class Transcoder {
       this.socketSend()
     }
 
-    const fpsWorker = new Worker('./src/ffmpeg/fpscheck-worker.ts', {
-      workerData: queue,
-    })
+    const fpsWorker = new Worker(
+      workerFile('fpscheck-worker'),
+      workerOptions(queue)
+    )
     fpsWorker.on('message', (msg: number | { error: string }) => {
       if (typeof msg !== 'number') {
         logError(`fpscheck-worker error: ${msg.error}`)
@@ -174,9 +190,10 @@ export class Transcoder {
         logError(new Error(`fpscheck-worker stopped with exit code ${code}`))
     })
 
-    const framecountWorker = new Worker('./src/ffmpeg/framecount-worker.ts', {
-      workerData: queue,
-    })
+    const framecountWorker = new Worker(
+      workerFile('framecount-worker'),
+      workerOptions(queue)
+    )
     framecountWorker.on('message', (msg: number | { error: string }) => {
       if (typeof msg !== 'number') {
         logError(`framecount-worker error: ${msg.error}`)
@@ -196,9 +213,10 @@ export class Transcoder {
   }
 
   private screenshot(queue: Queue) {
-    const screenshotWorker = new Worker('./src/ffmpeg/screenshot-worker.ts', {
-      workerData: queue,
-    })
+    const screenshotWorker = new Worker(
+      workerFile('screenshot-worker'),
+      workerOptions(queue)
+    )
     screenshotWorker.on('message', (msg: string | { error: string }) => {
       if (typeof msg !== 'string') {
         logError(`screenshot-worker error: ${msg.error}`)
@@ -217,9 +235,10 @@ export class Transcoder {
   }
 
   private transcode(queue: Queue) {
-    const transcodeWorker = new Worker('./src/ffmpeg/transcode-worker.ts', {
-      workerData: queue,
-    })
+    const transcodeWorker = new Worker(
+      workerFile('transcode-worker'),
+      workerOptions(queue)
+    )
     let resultReceived = false
     transcodeWorker.on('message', (msg: TranscodeWorkerMessage) => {
       if ('progress' in msg) {

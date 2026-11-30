@@ -9,7 +9,7 @@ import {
   getDriveFile,
   getConferences,
 } from './watcher/pubsub'
-import { PrismaClient } from '@prisma/client'
+import { prisma } from './db'
 import type { Queue } from './types'
 import { logInfo, logError } from './logger'
 
@@ -24,46 +24,41 @@ const timeoutArr = new Map<string, NodeJS.Timeout>()
 const transcoder = new Transcoder({ showLogs: true })
 
 const getAllUnfinished = async () => {
-  const prisma = new PrismaClient()
-  try {
-    const maxAgeDays = replayMaxAgeDays()
-    const undownloaded = await prisma.videoProcess.findMany({
-      where: unfinishedWhere(new Date(), maxAgeDays),
-    })
-    logInfo(
-      `Found ${undownloaded.length} unfinished recordings from the last ${maxAgeDays} days`
-    )
-    for (const data of undownloaded) {
-      const conferenceIds = await getConferences(data.spaceName)
-      for (const conferenceId of conferenceIds) {
-        const fileIds = await getRecording(conferenceId)
-        if (fileIds.length === 0) continue
-        const multipleFiles = fileIds.length > 1
-        for (const [idx, fileId] of fileIds.entries()) {
-          const driveFile = await getDriveFile(fileId, data, idx, multipleFiles)
-          await prisma.videoProcess.update({
-            where: { id: data.id },
-            data: { downloaded: true },
-          })
-          const file: Queue = {
-            name: driveFile.replace('.mp4', ''),
-            inputPath: `${SourcePath}google/${driveFile}`,
-            outputPath: `${DestPath}${driveFile.replace('.mp4', '')}`,
-            autoPublish: true,
-            meta: {
-              id: Number(data.id),
-              participants: data.participants as number[],
-              className: data.className,
-            },
-          }
-          logInfo(`Downloaded ${file.name}`)
-          logInfo(`Added ${file.name} to queue`)
-          transcoder.add(file)
+  const maxAgeDays = replayMaxAgeDays()
+  const undownloaded = await prisma.videoProcess.findMany({
+    where: unfinishedWhere(new Date(), maxAgeDays),
+  })
+  logInfo(
+    `Found ${undownloaded.length} unfinished recordings from the last ${maxAgeDays} days`
+  )
+  for (const data of undownloaded) {
+    const conferenceIds = await getConferences(data.spaceName)
+    for (const conferenceId of conferenceIds) {
+      const fileIds = await getRecording(conferenceId)
+      if (fileIds.length === 0) continue
+      const multipleFiles = fileIds.length > 1
+      for (const [idx, fileId] of fileIds.entries()) {
+        const driveFile = await getDriveFile(fileId, data, idx, multipleFiles)
+        await prisma.videoProcess.update({
+          where: { id: data.id },
+          data: { downloaded: true },
+        })
+        const file: Queue = {
+          name: driveFile.replace('.mp4', ''),
+          inputPath: `${SourcePath}google/${driveFile}`,
+          outputPath: `${DestPath}${driveFile.replace('.mp4', '')}`,
+          autoPublish: true,
+          meta: {
+            id: Number(data.id),
+            participants: data.participants as number[],
+            className: data.className,
+          },
         }
+        logInfo(`Downloaded ${file.name}`)
+        logInfo(`Added ${file.name} to queue`)
+        transcoder.add(file)
       }
     }
-  } finally {
-    await prisma.$disconnect()
   }
 }
 
@@ -91,7 +86,6 @@ pubsub()
   .then(async (sub) => {
     await getAllUnfinished()
     logInfo('Starting pubsub')
-    const prisma = new PrismaClient()
     sub.on('message', async (message) => {
       if (
         message.attributes['ce-type'] !==

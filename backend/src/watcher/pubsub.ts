@@ -1,9 +1,10 @@
 import { JWT } from 'google-auth-library'
 import { PubSub, type Subscription } from '@google-cloud/pubsub'
 import { ConferenceRecordsServiceClient } from '@google-apps/meet'
-import { google } from 'googleapis'
-import { writeFile } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
+import { drive as googleDrive } from '@googleapis/drive'
+import { rename, rm } from 'node:fs/promises'
+import { createWriteStream, existsSync } from 'node:fs'
+import { pipeline } from 'node:stream/promises'
 import type { videoProcess } from '@prisma/client'
 import { logInfo, logError } from '../logger'
 
@@ -46,11 +47,17 @@ const saClient = new JWT({
   subject: Subject,
 })
 
+// Created once and reused. A ConferenceRecordsServiceClient opens its own gRPC
+// channel and is never garbage collected unless close()d, so building one per
+// call leaks a channel for every Pub/Sub message and replayed row.
+let meetClient: ConferenceRecordsServiceClient | undefined
+const getMeetClient = () =>
+  (meetClient ??= new ConferenceRecordsServiceClient({ authClient: saClient }))
+
+const driveClient = googleDrive({ version: 'v3', auth: saClient })
+
 export const getRecording = async (conferenceId: string): Promise<string[]> => {
-  const client = new ConferenceRecordsServiceClient({
-    authClient: saClient,
-  })
-  const [recordings] = await client.listRecordings({
+  const [recordings] = await getMeetClient().listRecordings({
     parent: conferenceId,
   })
   const fileIds = recordings
@@ -85,33 +92,28 @@ export const getDriveFile = async (
     return fileName
   }
 
-  const client = google.drive({
-    version: 'v3',
-    auth: saClient,
-  })
+  // Stream straight to disk: recordings are routinely gigabytes, and
+  // buffering one in memory before writing it balloons the process. The
+  // .part name keeps a half-written download from passing the existsSync
+  // check above on the next attempt.
+  const partPath = `${fullPath}.part`
   try {
-    const file = await client.files.get({
-      fileId,
-      alt: 'media',
-    })
-    if (file.status === 200) {
-      const data = file.data as unknown as Blob
-      await writeFile(fullPath, new Uint8Array(await data.arrayBuffer()))
-      return fileName
-    } else {
-      throw new Error('Failed to get file')
-    }
+    const file = await driveClient.files.get(
+      { fileId, alt: 'media' },
+      { responseType: 'stream' }
+    )
+    await pipeline(file.data, createWriteStream(partPath))
+    await rename(partPath, fullPath)
+    return fileName
   } catch (error) {
+    await rm(partPath, { force: true }).catch(() => undefined)
     logError(`Failed to get Drive file ${fileId}: ${error}`)
     throw new Error('Failed to get file')
   }
 }
 
 export const getConferences = async (spaceName: string): Promise<string[]> => {
-  const client = new ConferenceRecordsServiceClient({
-    authClient: saClient,
-  })
-  const [conferences] = await client.listConferenceRecords({
+  const [conferences] = await getMeetClient().listConferenceRecords({
     filter: `space.name="${spaceName}"`,
   })
   const conferenceIds = conferences

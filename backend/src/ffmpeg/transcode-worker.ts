@@ -71,6 +71,10 @@ const transcode = async () => {
     })
   }
 
+  // Only the tail of ffmpeg's stderr is kept for the failure log. ffmpeg
+  // prints a progress line about twice a second, so an unbounded buffer grows
+  // for the whole length of the job.
+  const StderrTailLimit = 64 * 1024
   let stderrBuffer = ''
   let resultSent = false
   // Report exactly once: { done } only for a clean ffmpeg exit, { failed }
@@ -87,6 +91,8 @@ const transcode = async () => {
   child.stderr.on('data', (data) => {
     const str = data.toString()
     stderrBuffer += str
+    if (stderrBuffer.length > StderrTailLimit * 2)
+      stderrBuffer = stderrBuffer.slice(-StderrTailLimit)
     parseProgress(str)
   })
   child.on('error', (err) => {
