@@ -14,7 +14,7 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /app
 
 COPY package.json yarn.lock ./
-COPY backend/package.json backend/tsconfig.json ./backend/
+COPY backend/package.json backend/tsconfig.json backend/tsconfig.build.json ./backend/
 COPY backend/prisma/ ./backend/prisma/
 COPY web/package.json web/tsconfig.json ./web/
 
@@ -25,10 +25,14 @@ COPY web/src/ ./web/src/
 COPY web/static/ ./web/static/
 COPY web/postcss.config.cjs web/svelte.config.js web/vite.config.js web/tailwind.config.cjs ./web/
 
-RUN yarn web build
+COPY scripts/ ./scripts/
+
+# Compile the backend ahead of time: running it through ts-node keeps the
+# TypeScript compiler (and every type it checked) resident, ~1.5 GiB at idle.
+RUN yarn backend prisma generate && yarn backend build && yarn web build
 
 EXPOSE 3000
 EXPOSE ${PORT}
 
 ENTRYPOINT ["/usr/bin/env"]
-CMD ["yarn", "start"]
+CMD ["bash", "scripts/start.sh"]

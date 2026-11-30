@@ -51,6 +51,7 @@ flowchart LR
 | Pub/Sub listener | `backend/src/watcher/pubsub.ts` | Receive Meet events, download from Drive |
 | Orchestrator | `backend/src/index.ts` | Wire sources → queue, debounce, replay unfinished |
 | Transcoder | `backend/src/ffmpeg/ffmpeg.ts` | Singleton job queue, spawn workers, publish |
+| DB client | `backend/src/db.ts` | The single shared `PrismaClient` |
 | Workers | `backend/src/ffmpeg/*-worker.ts` | fpscheck / framecount / screenshot / transcode |
 | API | `backend/src/api/express.ts` | REST `/status` & `/queue`, Socket.io broadcasts |
 | Web UI | `web/src/routes/+page.svelte` | Live status & queue display |

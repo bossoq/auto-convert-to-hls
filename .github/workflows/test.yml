@@ -22,5 +22,8 @@ jobs:
       - name: Install dependencies
         run: yarn install --frozen-lockfile
 
+      - name: Build backend
+        run: yarn backend prisma generate && yarn backend build
+
       - name: Run tests
         run: yarn test

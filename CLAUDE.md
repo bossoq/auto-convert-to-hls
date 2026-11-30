@@ -15,8 +15,11 @@ yarn web-dev          # web only
 
 **Production:**
 ```bash
-yarn start            # generate Prisma client, then run backend + built web (port 3000)
+yarn start            # generate Prisma client, compile the backend (tsc → backend/dist), then run backend + built web (port 3000)
+yarn backend build    # compile the backend only
 ```
+
+Production never runs through ts-node: `backend/dist/index.js` is plain compiled JS, started by `scripts/start.sh` (the Docker `CMD`), which launches `node` directly rather than via `yarn`. Under ts-node the backend idled at ~1.5 GiB (in-process type-checking); compiled it idles at ~110 MB. `yarn web build` must have run before `yarn start`.
 
 **Web workspace:**
 ```bash
@@ -54,11 +57,11 @@ The system automatically converts MP4 recordings to multi-rendition HLS for vide
 
 **Ingestion path 1 — filesystem watcher** (`watcher/watcher.ts`): Chokidar watches the top level of the `SOURCE` directory (default `/source/`, `depth: 0`) for new `.mp4` files; hidden files and anything in subdirectories (`google/`, `converted/`) are excluded by `isIgnored()`. The predicate must never ignore the `SOURCE` root itself — chokidar evaluates it too, and ignoring it silently disables the watcher. `awaitWriteFinish` (10 s stable size) plus a 10-second debounce in `index.ts` wait for file transfers to complete before enqueuing.
 
-**Ingestion path 2 — Google Pub/Sub** (`watcher/pubsub.ts`): Listens for `google.workspace.meet.recording.v2.fileGenerated` events. On receipt, downloads the recording from Google Drive into `SOURCE/google/`, then enqueues it for transcoding. On startup, `getAllUnfinished()` replays `processed=false` records created within the last `REPLAY_MAX_AGE_DAYS` (default 30, see `watcher/unfinished.ts`) — older rows can't yield a recording (Meet keeps conference records ~30 days; rooms that were never recorded stay unprocessed forever).
+**Ingestion path 2 — Google Pub/Sub** (`watcher/pubsub.ts`): Listens for `google.workspace.meet.recording.v2.fileGenerated` events. On receipt, streams the recording from Google Drive into `SOURCE/google/` (written as `<name>.mp4.part`, renamed when complete — never buffered in memory), then enqueues it for transcoding. The Meet (`ConferenceRecordsServiceClient`) and Drive (`@googleapis/drive`) clients are module-level singletons; creating a Meet client per call leaks a gRPC channel each time. On startup, `getAllUnfinished()` replays `processed=false` records created within the last `REPLAY_MAX_AGE_DAYS` (default 30, see `watcher/unfinished.ts`) — older rows can't yield a recording (Meet keeps conference records ~30 days; rooms that were never recorded stay unprocessed forever).
 
 **Transcoder** (`ffmpeg/ffmpeg.ts`): A singleton `Transcoder` class with an internal queue. Jobs are processed one at a time. For each job it:
 1. Creates the output directory under `DEST`
-2. Spawns three concurrent worker threads: `fpscheck-worker.ts` + `framecount-worker.ts` (for progress tracking), `screenshot-worker.ts` (cover image at 00:00:10), and `transcode-worker.ts` (actual encoding)
+2. Spawns worker threads (resolved next to `ffmpeg.ts` via `__dirname`, so `.js` in `dist/` and `.ts` under `ts-node-dev`): `fpscheck-worker.ts` + `framecount-worker.ts` (for progress tracking), `screenshot-worker.ts` (cover image at 00:00:10), and `transcode-worker.ts` (actual encoding)
 3. Transcodes to 4 renditions (360p/480p/720p/1080p) using NVIDIA cuvid hardware acceleration (`h264_cuvid`). The transcode worker reports `{ done }` only on a clean ffmpeg exit, otherwise `{ failed }`.
 4. On `{ failed }` (or a worker crash): logs the error and moves on — no master playlist, no move, no publish; the source stays in place for a retry.
 5. On `{ done }` (`finish()`): writes the HLS master playlist (`index.m3u8`) **last**, so a folder never advertises renditions that were not fully produced, then moves the source file to a `converted/` subdirectory
@@ -75,6 +78,8 @@ The job/queue shape is defined by the `Queue` interface in `types.ts`: `{ name, 
 SvelteKit frontend. Connects to the backend via Socket.io (URL from `PUBLIC_SOCKET_URL` env var, defaults to same origin) to display live transcoding status and queue. Built with Tailwind CSS.
 
 ### Database (Prisma + PostgreSQL)
+
+The whole backend shares one `PrismaClient`, exported from `backend/src/db.ts` — do not `new PrismaClient()` elsewhere (each instance has its own query engine and connection pool).
 
 Key models (`backend/prisma/schema.prisma`):
 - `videoProcess` — tracks Google Meet recordings: `spaceName`, `createdAt`, `subscribed`, `downloaded`, `processed`, `participants` (JSON array of user ids), `className`, and `teacherId` → `teacher` relation to `userTable`.
@@ -109,7 +114,7 @@ Key models (`backend/prisma/schema.prisma`):
 `docker-compose.yaml` mounts host paths and uses `runtime: nvidia`, passing `NVIDIA_VISIBLE_DEVICES`/`NVIDIA_DRIVER_CAPABILITIES` to the container.
 
 Four GitHub Actions workflows:
-- `.github/workflows/test.yml` — runs `yarn test` (Vitest, 61 tests) on Node 24 for every push and PR to `main`.
+- `.github/workflows/test.yml` — compiles the backend (`yarn backend build`) and runs `yarn test` (Vitest, 61 tests) on Node 24 for every push and PR to `main`.
 - `.github/workflows/main.yml` ("CI") — on every push, runs `yarn web lint` then `yarn web build` (lints and builds the web workspace on Node 24).
 - `.github/workflows/docker.yml` — builds and pushes to `ghcr.io/bossoq/auto-convert-to-hls` on every push to `main`, tagged with short SHA and `latest`.
 - `.github/workflows/release.yml` — on a PR merged into `main` that carries the `release` label, reads the version from `package.json`, creates a GitHub Release (`v<version>`), and pushes a versioned + `latest` image. (The old `/release` body marker is no longer used.)
